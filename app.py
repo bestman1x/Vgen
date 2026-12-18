@@ -2,17 +2,11 @@ import streamlit as st
 import asyncio
 import json
 import logging
-import os
 import urllib.parse
 import re
 from urllib.parse import urlparse
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError, Error as PlaywrightError
 from pypdf import PdfReader
-
-# ============================================================
-# CRITICAL FIX: Install the Chromium binary for Streamlit Cloud
-# ============================================================
-os.system("playwright install chromium")
 
 # Safely import playwright-stealth
 try:
@@ -104,7 +98,6 @@ def parse_fiverr_text(text, skip_ongoing=True):
     seen = set()
 
     def try_add(tok, line_text=""):
-        # Check if user wants to skip ongoing collaborations
         if skip_ongoing and 'collaboration' in line_text.lower():
             return 
             
@@ -119,10 +112,7 @@ def parse_fiverr_text(text, skip_ongoing=True):
                 j = i - offset
                 if j >= 0:
                     tok = last_token(lines[j])
-                    
-                    # We check both the line with the username and the line with "Ongoing"
                     check_text = lines[j] + " " + line
-                    
                     if is_username(tok):
                         try_add(tok, check_text)
                         break
@@ -146,7 +136,7 @@ def validate_vgen_url(url):
         if parsed.hostname not in ("vgen.co", "www.vgen.co"): return False
         if not parsed.path.strip("/"): return False
         return True
-    except:
+    except Exception:
         return False
 
 async def run_vgen_scraper(url, start_pg, end_pg, status_text):
@@ -163,7 +153,21 @@ async def run_vgen_scraper(url, start_pg, end_pg, status_text):
             p_manager = async_playwright()
 
         async with p_manager as p:
-            browser = await p.chromium.launch(headless=True)
+            # Cloud-safe Chromium launch arguments
+            browser = await p.chromium.launch(
+                headless=True,
+                args=[
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                    "--disable-software-rasterizer",
+                    "--disable-extensions",
+                    "--disable-background-networking",
+                    "--no-first-run",
+                    "--mute-audio"
+                ]
+            )
             context = await browser.new_context(
                 user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                             "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -173,10 +177,12 @@ async def run_vgen_scraper(url, start_pg, end_pg, status_text):
             page = await context.new_page()
             page.set_default_timeout(15000)
 
-            # Fixed the NameError bug here
             if HAS_STEALTH_CLASS is False:
-                from playwright_stealth import stealth_async
-                await stealth_async(page)
+                try:
+                    from playwright_stealth import stealth_async
+                    await stealth_async(page)
+                except Exception:
+                    pass
 
             status_text.info("Opening VGen profile...")
             await page.goto(url, wait_until="domcontentloaded", timeout=30000)
@@ -265,12 +271,15 @@ async def run_vgen_scraper(url, start_pg, end_pg, status_text):
             return all_usernames
 
     except Exception as e:
-        status_text.error(f"An unexpected error occurred: {e}")
+        logger.exception("VGen scraper failed")
+        status_text.error(f"An unexpected error occurred: {type(e).__name__}: {e}")
         return None
     finally:
         if browser:
-            try: await browser.close()
-            except: pass
+            try:
+                await browser.close()
+            except Exception:
+                pass
 
 # ============================================================
 # MAIN STREAMLIT UI (TABS)
@@ -315,13 +324,11 @@ with tab_fiverr:
     uploaded_file = st.file_uploader("Upload Fiverr PDF", type=["pdf"])
     
     if uploaded_file is not None:
-        # Checkbox to filter out ongoing collaborations
         skip_collab = st.checkbox("Skip users with 'Ongoing collaboration' badge", value=True)
         
         if st.button("Extract from PDF", type="primary"):
             with st.spinner("Parsing PDF..."):
                 try:
-                    # Read PDF in memory
                     reader = PdfReader(uploaded_file)
                     full_text = ""
                     for page in reader.pages:
@@ -329,7 +336,6 @@ with tab_fiverr:
                         if extracted:
                             full_text += extracted + "\n"
                     
-                    # Parse usernames, passing the checkbox value
                     usernames = parse_fiverr_text(full_text, skip_ongoing=skip_collab)
                     
                     if usernames:
