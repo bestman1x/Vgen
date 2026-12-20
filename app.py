@@ -2,6 +2,9 @@ import streamlit as st
 import asyncio
 import json
 import logging
+import os
+import glob
+import subprocess
 import urllib.parse
 import re
 from urllib.parse import urlparse
@@ -107,8 +110,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <div class="toast" id="toast">Copied!</div>
 
 <script>
-  // Usernames are injected directly into the downloaded file.
-  // If opened via dashboard URL (#data=...), it will read from the URL instead.
   const EMBEDDED_USERNAMES = __EMBEDDED_USERNAMES__;
 
   function getUsernames() {
@@ -293,7 +294,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     showToast("Highlight & streak cleared");
   });
 
-  // Initialize
   countEl.textContent = usernames.length;
   render();
   window.addEventListener("load", restoreAndScroll);
@@ -391,7 +391,6 @@ def parse_fiverr_text(text, skip_ongoing=True):
             seen.add(tok)
             usernames.append(tok)
 
-    # RULE 1: Username is usually 2 lines above "Ongoing collaboration"
     for i, line in enumerate(lines):
         if 'Ongoing collaboration' in line:
             for offset in (2, 1, 3): 
@@ -403,7 +402,6 @@ def parse_fiverr_text(text, skip_ongoing=True):
                         try_add(tok, check_text)
                         break
 
-    # RULE 2: Catch the last review (after "Duration")
     for i, line in enumerate(lines):
         if 'Duration' in line:
             for j in range(i + 1, min(i + 3, len(lines))):
@@ -425,6 +423,47 @@ def validate_vgen_url(url):
     except Exception:
         return False
 
+def find_or_install_chromium():
+    """
+    Find an existing Chromium executable, or install it if missing.
+    Returns executable_path string or None (to use Playwright default).
+    """
+    # 1. Look for full chromium binary in Playwright cache
+    patterns = [
+        "/home/appuser/.cache/ms-playwright/chromium-*/chrome-linux/chrome",
+        os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux/chrome"),
+        "/root/.cache/ms-playwright/chromium-*/chrome-linux/chrome",
+    ]
+    for pattern in patterns:
+        matches = glob.glob(pattern)
+        if matches:
+            return matches[0]
+
+    # 2. Look for system chromium
+    for sys_path in ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"]:
+        if os.path.exists(sys_path):
+            return sys_path
+
+    # 3. If missing, install chromium quietly
+    try:
+        subprocess.run(
+            ["python", "-m", "playwright", "install", "chromium"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=180
+        )
+    except Exception as e:
+        logger.warning(f"Playwright install attempt failed: {e}")
+
+    # 4. Re-check cache
+    for pattern in patterns:
+        matches = glob.glob(pattern)
+        if matches:
+            return matches[0]
+
+    return None
+
 async def run_vgen_scraper(url, start_pg, end_pg, status_text):
     browser = None
     all_usernames = []
@@ -432,16 +471,18 @@ async def run_vgen_scraper(url, start_pg, end_pg, status_text):
 
     try:
         status_text.info("Initializing browser...")
-        
+        executable_path = find_or_install_chromium()
+        logger.info(f"Using Chromium executable: {executable_path or 'Playwright default'}")
+
         if HAS_STEALTH_CLASS:
             p_manager = Stealth().use_async(async_playwright())
         else:
             p_manager = async_playwright()
 
         async with p_manager as p:
-            browser = await p.chromium.launch(
-                headless=True,
-                args=[
+            launch_kwargs = {
+                "headless": True,
+                "args": [
                     "--no-sandbox",
                     "--disable-setuid-sandbox",
                     "--disable-dev-shm-usage",
@@ -452,7 +493,14 @@ async def run_vgen_scraper(url, start_pg, end_pg, status_text):
                     "--no-first-run",
                     "--mute-audio"
                 ]
-            )
+            }
+            if executable_path:
+                launch_kwargs["executable_path"] = executable_path
+            else:
+                # Force full chromium instead of headless shell
+                launch_kwargs["channel"] = "chromium"
+
+            browser = await p.chromium.launch(**launch_kwargs)
             context = await browser.new_context(
                 user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                             "AppleWebKit/537.36 (KHTML, like Gecko) "
