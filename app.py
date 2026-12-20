@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import glob
+import shutil
 import subprocess
 import urllib.parse
 import re
@@ -423,45 +424,79 @@ def validate_vgen_url(url):
     except Exception:
         return False
 
-def find_or_install_chromium():
+def ensure_chromium():
     """
-    Find an existing Chromium executable, or install it if missing.
-    Returns executable_path string or None (to use Playwright default).
+    Find or install a usable Chromium executable.
+    Priority:
+      1. System Chromium installed via packages.txt (/usr/bin/chromium*)
+      2. Playwright cache (chromium-*/chrome-linux*/chrome)
+      3. Run `playwright install chromium` at runtime
     """
-    # 1. Look for full chromium binary in Playwright cache
-    patterns = [
+    # 1. System chromium (installed via packages.txt)
+    for sys_path in [
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+    ]:
+        if os.path.exists(sys_path):
+            logger.info(f"Using system Chromium: {sys_path}")
+            return sys_path
+    which_chrome = shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
+    if which_chrome:
+        logger.info(f"Using Chromium from PATH: {which_chrome}")
+        return which_chrome
+
+    # 2. Playwright cache
+    cache_patterns = [
+        "/home/appuser/.cache/ms-playwright/chromium-*/chrome-linux64/chrome",
         "/home/appuser/.cache/ms-playwright/chromium-*/chrome-linux/chrome",
+        os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome"),
         os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux/chrome"),
+        "/root/.cache/ms-playwright/chromium-*/chrome-linux64/chrome",
         "/root/.cache/ms-playwright/chromium-*/chrome-linux/chrome",
     ]
-    for pattern in patterns:
+    for pattern in cache_patterns:
         matches = glob.glob(pattern)
         if matches:
+            logger.info(f"Using cached Playwright Chromium: {matches[0]}")
             return matches[0]
 
-    # 2. Look for system chromium
-    for sys_path in ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"]:
-        if os.path.exists(sys_path):
-            return sys_path
-
-    # 3. If missing, install chromium quietly
+    # 3. Install via Playwright CLI at runtime
+    logger.info("Chromium not found. Running playwright install chromium...")
     try:
-        subprocess.run(
+        result = subprocess.run(
             ["python", "-m", "playwright", "install", "chromium"],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=180
+            capture_output=True,
+            text=True,
+            timeout=300
         )
+        logger.info(f"playwright install returncode: {result.returncode}")
+        if result.stdout:
+            logger.info(f"stdout: {result.stdout[:1000]}")
+        if result.stderr:
+            logger.warning(f"stderr: {result.stderr[:1000]}")
     except Exception as e:
-        logger.warning(f"Playwright install attempt failed: {e}")
+        logger.error(f"playwright install error: {e}")
 
     # 4. Re-check cache
-    for pattern in patterns:
+    for pattern in cache_patterns:
         matches = glob.glob(pattern)
         if matches:
+            logger.info(f"Using Chromium after install: {matches[0]}")
             return matches[0]
 
+    # 5. Deep walk of cache directory
+    for base in [os.path.expanduser("~/.cache/ms-playwright"), "/home/appuser/.cache/ms-playwright"]:
+        if os.path.exists(base):
+            for root, _, files in os.walk(base):
+                for f in files:
+                    if f == "chrome" and "chrome-linux" in root:
+                        path = os.path.join(root, f)
+                        logger.info(f"Found Chromium via walk: {path}")
+                        return path
+
+    logger.error("No Chromium executable found.")
     return None
 
 async def run_vgen_scraper(url, start_pg, end_pg, status_text):
@@ -471,8 +506,10 @@ async def run_vgen_scraper(url, start_pg, end_pg, status_text):
 
     try:
         status_text.info("Initializing browser...")
-        executable_path = find_or_install_chromium()
-        logger.info(f"Using Chromium executable: {executable_path or 'Playwright default'}")
+        executable_path = ensure_chromium()
+        if not executable_path:
+            status_text.error("Chromium could not be found or installed. Check app logs.")
+            return None
 
         if HAS_STEALTH_CLASS:
             p_manager = Stealth().use_async(async_playwright())
@@ -480,9 +517,10 @@ async def run_vgen_scraper(url, start_pg, end_pg, status_text):
             p_manager = async_playwright()
 
         async with p_manager as p:
-            launch_kwargs = {
-                "headless": True,
-                "args": [
+            browser = await p.chromium.launch(
+                headless=True,
+                executable_path=executable_path,
+                args=[
                     "--no-sandbox",
                     "--disable-setuid-sandbox",
                     "--disable-dev-shm-usage",
@@ -493,14 +531,7 @@ async def run_vgen_scraper(url, start_pg, end_pg, status_text):
                     "--no-first-run",
                     "--mute-audio"
                 ]
-            }
-            if executable_path:
-                launch_kwargs["executable_path"] = executable_path
-            else:
-                # Force full chromium instead of headless shell
-                launch_kwargs["channel"] = "chromium"
-
-            browser = await p.chromium.launch(**launch_kwargs)
+            )
             context = await browser.new_context(
                 user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                             "AppleWebKit/537.36 (KHTML, like Gecko) "
